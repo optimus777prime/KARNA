@@ -12,6 +12,8 @@ import 'package:torch_light/torch_light.dart';
 import 'package:vibration/vibration.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'call_link_view.dart';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setSystemUIOverlayStyle(
@@ -28,7 +30,10 @@ void main() {
 enum CaptionLanguage {
   englishIndia(localeId: 'en_IN', label: 'English', shortCode: 'EN'),
   kannadaIndia(localeId: 'kn_IN', label: 'ಕನ್ನಡ', shortCode: 'KN'),
-  teluguIndia(localeId: 'te_IN', label: 'తెలుగు', shortCode: 'TE');
+  teluguIndia(localeId: 'te_IN', label: 'తెలుగు', shortCode: 'TE'),
+  tamilIndia(localeId: 'ta_IN', label: 'தமிழ்', shortCode: 'TA'),
+  hindiIndia(localeId: 'hi_IN', label: 'हिन्दी', shortCode: 'HI'),
+  malayalamIndia(localeId: 'ml_IN', label: 'മലയാളം', shortCode: 'ML');
 
   const CaptionLanguage({
     required this.localeId,
@@ -39,6 +44,11 @@ enum CaptionLanguage {
   final String localeId;
   final String label;
   final String shortCode;
+}
+
+enum KarnaMode {
+  callLink,
+  mic,
 }
 
 enum CaptionEngineStatus {
@@ -109,6 +119,8 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
     with WidgetsBindingObserver {
   static const MethodChannel _audioChannel =
       MethodChannel('com.karna.livecaptions/audio');
+  static const MethodChannel _textChannel =
+      MethodChannel('com.karna.livecaptions/text');
 
   static const double _minFontSize = 20.0;
   static const double _maxFontSize = 44.0;
@@ -118,6 +130,8 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
   static const Duration _errorRestartDelay = Duration(milliseconds: 420);
   static const Duration _torchBlinkInterval = Duration(milliseconds: 450);
 
+  final GlobalKey<CallLinkViewState> _callLinkKey =
+      GlobalKey<CallLinkViewState>();
   final SpeechToText _speech = SpeechToText();
   final ScrollController _scrollController = ScrollController();
 
@@ -125,8 +139,16 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
   String _livePartial = '';
   double _fontSize = 28.0;
 
+  KarnaMode _mode = KarnaMode.callLink;
   CaptionLanguage _selectedLanguage = CaptionLanguage.englishIndia;
   CaptionEngineStatus _engineStatus = CaptionEngineStatus.stopped;
+
+  bool _callLinkConnecting = false;
+  bool _callLinkActive = false;
+  bool _callLinkPeerConnected = false;
+  bool _callLinkHasTranscript = false;
+  bool _isVoiceReplying = false;
+  String _voiceReplyPartial = '';
 
   bool _speechInitialized = false;
   List<LocaleName> _availableLocales = <LocaleName>[];
@@ -142,9 +164,8 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
   String? _statusHint;
 
   bool _speakerphoneOn = false;
-  bool _autoStartOnCalls = true;
+  bool _autoStartOnCalls = false;
   bool _phonePermissionGranted = false;
-  bool _micPermissionGranted = false;
   bool _micPermissionPermanentlyDenied = false;
 
   StreamSubscription<PhoneState>? _phoneStateSubscription;
@@ -193,20 +214,20 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
   }
 
   Future<void> _bootstrap() async {
-    await _requestStartupPermissions();
+    await _refreshPermissionFlags();
     await _syncSpeakerphoneState();
-    await _initSpeechRecognizer();
-    _listenToPhoneState();
+    if (_phonePermissionGranted) {
+      _listenToPhoneState();
+    }
   }
 
-  Future<void> _requestStartupPermissions() async {
+  Future<void> _requestCallAlertPermissions() async {
     if (!Platform.isAndroid && !Platform.isIOS) {
       return;
     }
 
     try {
       final Map<Permission, PermissionStatus> statuses = await <Permission>[
-        Permission.microphone,
         Permission.phone,
         Permission.camera,
       ].request();
@@ -215,25 +236,156 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
         return;
       }
 
-      final PermissionStatus? micStatus = statuses[Permission.microphone];
       final PermissionStatus? phoneStatus = statuses[Permission.phone];
+      final bool granted = phoneStatus?.isGranted ?? false;
 
       setState(() {
-        _micPermissionGranted = micStatus?.isGranted ?? false;
-        _micPermissionPermanentlyDenied =
-            micStatus?.isPermanentlyDenied ?? false;
-        _phonePermissionGranted = phoneStatus?.isGranted ?? false;
-        if (!_micPermissionGranted) {
-          _statusHint = _micPermissionPermanentlyDenied
-              ? 'Microphone permission permanently denied. Enable in Settings.'
-              : 'Microphone permission is required for live captions.';
-        } else if (!_phonePermissionGranted && Platform.isAndroid) {
+        _phonePermissionGranted = granted;
+        if (!granted && Platform.isAndroid) {
+          _autoStartOnCalls = false;
           _statusHint =
               'Phone permission not granted — auto-start on calls unavailable.';
+        } else {
+          _statusHint = null;
         }
       });
+
+      if (granted) {
+        _listenToPhoneState();
+      }
     } catch (e) {
       debugPrint('Permission request failed: $e');
+    }
+  }
+
+  Future<void> _shareText(String text) async {
+    if (Platform.isAndroid) {
+      try {
+        await _textChannel.invokeMethod<bool>(
+          'shareText',
+          <String, String>{
+            'text': text,
+            'subject': 'KARNA captions',
+          },
+        );
+        return;
+      } on PlatformException catch (e) {
+        debugPrint('Share channel failed: ${e.code} ${e.message}');
+      } catch (e) {
+        debugPrint('Share error: $e');
+      }
+    }
+
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Copied to clipboard'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  Future<void> _switchMode(KarnaMode nextMode) async {
+    if (_mode == nextMode) {
+      return;
+    }
+
+    if (nextMode == KarnaMode.callLink && _captionsActive) {
+      await _stopCaptions();
+    } else if (nextMode == KarnaMode.mic && _isVoiceReplying) {
+      await _stopVoiceReply(sendPending: false);
+    }
+
+    if (_disposed || !mounted) {
+      return;
+    }
+    setState(() {
+      _mode = nextMode;
+      _statusHint = null;
+    });
+  }
+
+  Future<void> _toggleVoiceReply() async {
+    if (_isVoiceReplying) {
+      await _stopVoiceReply(sendPending: true);
+    } else {
+      await _startVoiceReply();
+    }
+  }
+
+  Future<void> _startVoiceReply() async {
+    final bool hasMic = await _ensureMicrophonePermission();
+    if (!hasMic || _disposed || !mounted) {
+      return;
+    }
+
+    if (!_speechInitialized) {
+      await _initSpeechRecognizer();
+      if (!_speechInitialized || _disposed || !mounted) {
+        return;
+      }
+    }
+
+    if (_captionsActive) {
+      await _stopCaptions();
+    }
+
+    setState(() {
+      _isVoiceReplying = true;
+      _voiceReplyPartial = '';
+    });
+
+    final String localeId = _resolveLocaleId(_selectedLanguage);
+    final bool preferOnDevice =
+        !_onlineFallbackLanguages.contains(_selectedLanguage);
+
+    try {
+      await _speech.listen(
+        onResult: _onSpeechResult,
+        listenOptions: SpeechListenOptions(
+          listenFor: const Duration(seconds: 30),
+          pauseFor: const Duration(seconds: 3),
+          localeId: localeId,
+          listenMode: ListenMode.dictation,
+          partialResults: true,
+          cancelOnError: true,
+          onDevice: preferOnDevice,
+          autoPunctuation: true,
+          enableHapticFeedback: false,
+        ),
+      );
+    } catch (e) {
+      debugPrint('Voice reply listen failed: $e');
+      if (preferOnDevice) {
+        _onlineFallbackLanguages.add(_selectedLanguage);
+      }
+      if (mounted) {
+        setState(() {
+          _isVoiceReplying = false;
+          _voiceReplyPartial = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _stopVoiceReply({required bool sendPending}) async {
+    final String pending = _voiceReplyPartial.trim();
+    if (mounted) {
+      setState(() {
+        _isVoiceReplying = false;
+        _voiceReplyPartial = '';
+      });
+    } else {
+      _isVoiceReplying = false;
+      _voiceReplyPartial = '';
+    }
+
+    await _stopSpeechEngine();
+
+    if (sendPending && pending.isNotEmpty) {
+      _callLinkKey.currentState?.sendSpokenReply(pending);
     }
   }
 
@@ -249,7 +401,6 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
         return;
       }
       setState(() {
-        _micPermissionGranted = micStatus.isGranted;
         _micPermissionPermanentlyDenied = micStatus.isPermanentlyDenied;
         _phonePermissionGranted = phoneStatus.isGranted;
       });
@@ -267,7 +418,6 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
       if (current.isGranted) {
         if (mounted) {
           setState(() {
-            _micPermissionGranted = true;
             _micPermissionPermanentlyDenied = false;
           });
         }
@@ -278,7 +428,6 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
       final bool granted = requested.isGranted;
       if (mounted) {
         setState(() {
-          _micPermissionGranted = granted;
           _micPermissionPermanentlyDenied = requested.isPermanentlyDenied;
           if (!granted) {
             _statusHint = requested.isPermanentlyDenied
@@ -727,6 +876,21 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
       return;
     }
 
+    if (_isVoiceReplying) {
+      if (result.finalResult) {
+        setState(() {
+          _isVoiceReplying = false;
+          _voiceReplyPartial = '';
+        });
+        _callLinkKey.currentState?.sendSpokenReply(words);
+      } else {
+        setState(() {
+          _voiceReplyPartial = words;
+        });
+      }
+      return;
+    }
+
     _consecutiveErrors = 0;
 
     setState(() {
@@ -746,6 +910,20 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
 
   void _onSpeechStatus(String status) {
     if (_disposed || !mounted) {
+      return;
+    }
+
+    if (_isVoiceReplying) {
+      if (status == 'notListening' || status == 'done') {
+        final String pending = _voiceReplyPartial.trim();
+        setState(() {
+          _isVoiceReplying = false;
+          _voiceReplyPartial = '';
+        });
+        if (pending.isNotEmpty) {
+          _callLinkKey.currentState?.sendSpokenReply(pending);
+        }
+      }
       return;
     }
 
@@ -780,6 +958,20 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
     }
 
     final String msg = error.errorMsg.toLowerCase();
+    if (_isVoiceReplying) {
+      final bool isOfflinePackMissing = msg.contains('language_unavailable') ||
+          msg.contains('language_not_supported') ||
+          msg.contains('not_available');
+      if (isOfflinePackMissing) {
+        _onlineFallbackLanguages.add(_selectedLanguage);
+      }
+      setState(() {
+        _isVoiceReplying = false;
+        _voiceReplyPartial = '';
+      });
+      return;
+    }
+
     _commitLivePartial();
 
     final bool isSilenceOrNoMatch =
@@ -792,7 +984,6 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
     if (isPermissionError) {
       unawaited(_stopCaptions());
       setState(() {
-        _micPermissionGranted = false;
         _statusHint =
             'Microphone permission denied. Please grant permission in Settings.';
       });
@@ -921,6 +1112,10 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
       return;
     }
 
+    if (_isVoiceReplying) {
+      await _stopVoiceReply(sendPending: false);
+    }
+
     _restartTimer?.cancel();
     _isRestartPending = false;
     _commitLivePartial();
@@ -1033,41 +1228,195 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
       body: SafeArea(
         child: Column(
           children: <Widget>[
+            _buildModeBar(),
             _buildLanguageBar(),
-            _buildCallStatusBanner(),
             if (_statusHint != null) _buildHintBanner(_statusHint!),
-            Expanded(child: _buildCaptionFeed()),
-            _buildLivePartialCard(),
-            _buildBottomControls(),
+            Expanded(
+              child: IndexedStack(
+                index: _mode == KarnaMode.callLink ? 0 : 1,
+                children: <Widget>[
+                  CallLinkView(
+                    key: _callLinkKey,
+                    localeId: _selectedLanguage.localeId,
+                    languageLabel: _selectedLanguage.label,
+                    fontSize: _fontSize,
+                    isVoiceReplying: _isVoiceReplying,
+                    voiceReplyPartial: _voiceReplyPartial,
+                    onToggleVoiceReply: () => unawaited(_toggleVoiceReply()),
+                    onShareText: _shareText,
+                    onStateChanged: ({
+                      required bool isConnecting,
+                      required bool isActive,
+                      required bool peerConnected,
+                      required bool hasTranscript,
+                    }) {
+                      if (_disposed || !mounted) {
+                        return;
+                      }
+                      if (_callLinkConnecting != isConnecting ||
+                          _callLinkActive != isActive ||
+                          _callLinkPeerConnected != peerConnected ||
+                          _callLinkHasTranscript != hasTranscript) {
+                        setState(() {
+                          _callLinkConnecting = isConnecting;
+                          _callLinkActive = isActive;
+                          _callLinkPeerConnected = peerConnected;
+                          _callLinkHasTranscript = hasTranscript;
+                        });
+                      }
+                    },
+                  ),
+                  _buildMicBody(),
+                ],
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
+  Widget _buildMicBody() {
+    return Column(
+      children: <Widget>[
+        _buildCallStatusBanner(),
+        if (_callStatus == PhoneStateStatus.NOTHING && !_captionsActive)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(12, 2, 12, 4),
+            child: Text(
+              'For a phone call, answer in Phone, turn on speaker, then open KARNA.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white54,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        Expanded(child: _buildCaptionFeed()),
+        _buildLivePartialCard(),
+        _buildBottomControls(),
+      ],
+    );
+  }
+
+  Widget _buildModeBar() {
+    Widget buildTab(KarnaMode mode, IconData icon, String label) {
+      final bool selected = _mode == mode;
+      return Expanded(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: InkWell(
+            onTap: () => unawaited(_switchMode(mode)),
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+              decoration: BoxDecoration(
+                color: selected
+                    ? const Color(0xFF00E676)
+                    : const Color(0xFF1A1A1A),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: selected
+                      ? const Color(0xFF00E676)
+                      : const Color(0xFF3A3A3A),
+                  width: 1.5,
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    icon,
+                    size: 18,
+                    color: selected ? Colors.black : Colors.white70,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w900,
+                        color: selected ? Colors.black : Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      color: const Color(0xFF0A0A0A),
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 2),
+      child: Row(
+        children: <Widget>[
+          buildTab(KarnaMode.callLink, Icons.link_rounded, 'Call Link'),
+          buildTab(KarnaMode.mic, Icons.mic, 'Mic / Face-to-Face'),
+        ],
+      ),
+    );
+  }
+
   PreferredSizeWidget _buildTopAppBar() {
-    final (String label, Color color, IconData icon) = switch (_engineStatus) {
-      CaptionEngineStatus.live => (
-          'LIVE CAPTIONS',
-          const Color(0xFF00E676),
-          Icons.graphic_eq,
-        ),
-      CaptionEngineStatus.paused => (
-          'PAUSED',
-          const Color(0xFFFFC107),
-          Icons.pause_circle_filled,
-        ),
-      CaptionEngineStatus.reconnecting => (
-          'RECONNECTING...',
-          const Color(0xFF40C4FF),
-          Icons.sync,
-        ),
-      CaptionEngineStatus.stopped => (
-          'READY',
-          const Color(0xFF9E9E9E),
-          Icons.mic_off,
-        ),
-    };
+    final (String label, Color color, IconData icon) =
+        _mode == KarnaMode.callLink
+            ? (_callLinkPeerConnected
+                ? (
+                    'CALLER LIVE',
+                    const Color(0xFF00E676),
+                    Icons.graphic_eq,
+                  )
+                : _callLinkConnecting
+                    ? (
+                        'CONNECTING',
+                        const Color(0xFF40C4FF),
+                        Icons.sync,
+                      )
+                    : _callLinkActive
+                        ? (
+                            'WAITING',
+                            const Color(0xFFFFC107),
+                            Icons.hourglass_top_rounded,
+                          )
+                        : (
+                            'KARNA',
+                            const Color(0xFF00E676),
+                            Icons.link_rounded,
+                          ))
+            : switch (_engineStatus) {
+                CaptionEngineStatus.live => (
+                    'LIVE CAPTIONS',
+                    const Color(0xFF00E676),
+                    Icons.graphic_eq,
+                  ),
+                CaptionEngineStatus.paused => (
+                    'PAUSED',
+                    const Color(0xFFFFC107),
+                    Icons.pause_circle_filled,
+                  ),
+                CaptionEngineStatus.reconnecting => (
+                    'RECONNECTING...',
+                    const Color(0xFF40C4FF),
+                    Icons.sync,
+                  ),
+                CaptionEngineStatus.stopped => (
+                    'READY',
+                    const Color(0xFF9E9E9E),
+                    Icons.mic_off,
+                  ),
+              };
+
+    final bool canClear = _mode == KarnaMode.callLink
+        ? _callLinkHasTranscript
+        : (_committedEntries.isNotEmpty || _livePartial.isNotEmpty);
 
     const BoxConstraints compactConstraints = BoxConstraints(
       minWidth: 36,
@@ -1106,21 +1455,35 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
         ),
       ),
       actions: <Widget>[
-        IconButton(
-          tooltip: _speakerphoneOn ? 'Speakerphone ON' : 'Speakerphone OFF',
-          constraints: compactConstraints,
-          padding: const EdgeInsets.all(6),
-          onPressed: () => unawaited(_setSpeakerphone(!_speakerphoneOn)),
-          icon: Icon(
-            _speakerphoneOn ? Icons.volume_up : Icons.volume_off,
-            color: _speakerphoneOn
-                ? const Color(0xFF00E676)
-                : const Color(0xFFBDBDBD),
-            size: 22,
+        if (_mode == KarnaMode.mic)
+          IconButton(
+            tooltip: _speakerphoneOn ? 'Speakerphone ON' : 'Speakerphone OFF',
+            constraints: compactConstraints,
+            padding: const EdgeInsets.all(6),
+            onPressed: () => unawaited(_setSpeakerphone(!_speakerphoneOn)),
+            icon: Icon(
+              _speakerphoneOn ? Icons.volume_up : Icons.volume_off,
+              color: _speakerphoneOn
+                  ? const Color(0xFF00E676)
+                  : const Color(0xFFBDBDBD),
+              size: 22,
+            ),
+          )
+        else
+          IconButton(
+            tooltip: 'Relay server settings',
+            constraints: compactConstraints,
+            padding: const EdgeInsets.all(6),
+            onPressed: () =>
+                unawaited(_callLinkKey.currentState?.openRelaySettings()),
+            icon: const Icon(
+              Icons.settings_outlined,
+              color: Color(0xFFBDBDBD),
+              size: 21,
+            ),
           ),
-        ),
         IconButton(
-          tooltip: 'Decrease text size',
+          tooltip: 'Smaller text',
           constraints: compactConstraints,
           padding: const EdgeInsets.all(4),
           onPressed: _fontSize > _minFontSize ? _decreaseFontSize : null,
@@ -1137,18 +1500,24 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
           ),
         ),
         IconButton(
-          tooltip: 'Increase text size',
+          tooltip: 'Larger text',
           constraints: compactConstraints,
           padding: const EdgeInsets.all(4),
           onPressed: _fontSize < _maxFontSize ? _increaseFontSize : null,
           icon: const Icon(Icons.add, size: 22),
         ),
         IconButton(
-          tooltip: 'Clear screen',
+          tooltip: 'Clear captions',
           constraints: compactConstraints,
           padding: const EdgeInsets.all(6),
-          onPressed: (_committedEntries.isNotEmpty || _livePartial.isNotEmpty)
-              ? _clearCaptions
+          onPressed: canClear
+              ? () {
+                  if (_mode == KarnaMode.callLink) {
+                    _callLinkKey.currentState?.clearCaptions();
+                  } else {
+                    _clearCaptions();
+                  }
+                }
               : null,
           icon: const Icon(Icons.delete_outline, size: 22),
         ),
@@ -1162,11 +1531,12 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
       width: double.infinity,
       color: const Color(0xFF0D0D0D),
       padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-      child: Row(
-        children: CaptionLanguage.values.map((CaptionLanguage language) {
-          final bool selected = _selectedLanguage == language;
-          return Expanded(
-            child: Padding(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: CaptionLanguage.values.map((CaptionLanguage language) {
+            final bool selected = _selectedLanguage == language;
+            return Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: ChoiceChip(
                 selected: selected,
@@ -1182,26 +1552,22 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
                 ),
-                labelPadding: const EdgeInsets.symmetric(vertical: 4),
-                label: SizedBox(
-                  width: double.infinity,
-                  child: Text(
-                    language.label,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w800,
-                      color: selected ? Colors.black : Colors.white,
-                    ),
+                labelPadding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                label: Text(
+                  language.label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: selected ? Colors.black : Colors.white,
                   ),
                 ),
                 onSelected: (_) => unawaited(_switchLanguage(language)),
               ),
-            ),
-          );
-        }).toList(),
+            );
+          }).toList(),
+        ),
       ),
     );
   }
@@ -1323,7 +1689,7 @@ class _LiveCaptionScreenState extends State<LiveCaptionScreen>
                   _autoStartOnCalls = value;
                 });
                 if (value && !_phonePermissionGranted && Platform.isAndroid) {
-                  unawaited(_requestStartupPermissions());
+                  unawaited(_requestCallAlertPermissions());
                 }
               },
             ),

@@ -16,6 +16,7 @@ dependencies:
   permission_handler: ^13.1.1
   vibration: ^3.3.0
   torch_light: ^2.0.0
+  http: ^1.2.2
 
 dev_dependencies:
   flutter_test:

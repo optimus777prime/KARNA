@@ -1,6 +1,7 @@
 package com.karna.livecaptions
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -10,6 +11,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "com.karna.livecaptions/audio"
+    private val textChannelName = "com.karna.livecaptions/text"
     private var didSwitchToCommunicationMode = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -46,6 +48,42 @@ class MainActivity : FlutterActivity() {
                         result.success(readSpeakerphoneState(audioManager))
                     } catch (e: Exception) {
                         result.error("AUDIO_ERROR", e.message, null)
+                    }
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            textChannelName,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "shareText" -> {
+                    val text = call.argument<String>("text")
+                    val subject = call.argument<String>("subject")
+                    if (text.isNullOrBlank()) {
+                        result.error(
+                            "INVALID_ARGUMENT",
+                            "Expected non-empty string argument 'text'.",
+                            null,
+                        )
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, text)
+                            if (!subject.isNullOrBlank()) {
+                                putExtra(Intent.EXTRA_SUBJECT, subject)
+                            }
+                        }
+                        val chooser = Intent.createChooser(sendIntent, subject ?: "Share")
+                        startActivity(chooser)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SHARE_ERROR", e.message, null)
                     }
                 }
 
